@@ -114,6 +114,8 @@ def diff_check(cand_prog, cand_consts, spec_prog, spec_consts, n_inputs, cexs,
     exp = prog_on_tests(spec_prog, spec_consts, n_inputs, tests, width)
     for t, g, e in zip(tests, got, exp):
         if g != e:
+            if n_inputs <= 2:
+                return (t[0], t[1] if n_inputs == 2 else 0)
             return tuple(t)[:n_inputs]
     return None
 

@@ -339,6 +339,8 @@ def _equiv_core(cand_prog, spec_prog, consts, n_inputs, spec_consts, width,
             return ("UNSAT", None)
         if res == "SAT":
             vals = tuple(ctx.value_of(t) for t in inputs)
+            if n_inputs == 1:
+                vals = (vals[0], 0)
             return ("SAT", vals)
         return ("UNKNOWN", None)
     except Exception:

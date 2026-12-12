@@ -424,6 +424,8 @@ def extract_cex(text, arity):
         return None
     while len(vals) < arity:
         vals.append(0)
+    if arity == 1:
+        vals.append(0)
     return tuple(vals)
 
 
@@ -460,7 +462,7 @@ def run_lean(lean_code, path, arity=1, keep=False, timeout=300):
     if cex is not None:
         return ("CEX", cex, dt)
     if r.returncode != 0 or "error" in low:
-        return ("FAIL", out[-800:], dt)
+        return ("FAIL", out[-3500:], dt)
     ok, bad = audit_axioms(out)
     if not ok:
         return ("FAIL", "audit axiomes : " + str(bad)[:300], dt)
@@ -643,7 +645,7 @@ def _run_batch_lean(code, path, timeout, names):
     out = (r.stdout or "") + "\n" + (r.stderr or "")
     if r.returncode != 0 or re.search(
             r"(?im)^\s*(?:error|fatal error):", out):
-        reason = f"Lean returncode={r.returncode}: {out[-700:]}"
+        reason = f"Lean returncode={r.returncode}: {out[-3500:]}"
         return {n: ("FAIL", reason, dt) for n in names}
     if "sorryAx" in out:
         return {n: ("FAIL", "sorryAx détecté dans la sortie Lean", dt)
