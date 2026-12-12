@@ -125,8 +125,7 @@ _NAT_SIMP = ("BitVec.toNat_udiv, BitVec.toNat_umod, BitVec.toNat_mul, "
 # toNat + l'arithmétique linéaire `omega` (Presburger, même moteur que le
 # chemin nat constdiv) tranchent en ~1 s. Échec omega → escalade bv_decide
 # (fail-closed inchangé : seul Lean accepte le statut OK).
-_RING_SIMP = _NAT_SIMP + ", BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, " \
-    "Nat.shiftLeft_eq_mul_pow"
+_RING_SIMP = _NAT_SIMP + ", BitVec.toNat_shiftLeft, Nat.shiftLeft_eq"
 
 _LIT_BV_RE = re.compile(r"\((\d+) : BitVec (\d+)\)")
 # multiplicateur du mulhu : littéral OU `(BitVec.ofNat w M).toNat` (forme
