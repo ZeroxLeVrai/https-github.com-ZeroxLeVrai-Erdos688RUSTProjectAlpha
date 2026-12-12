@@ -157,7 +157,8 @@ def _validate_entry(entry):
     width, n_inputs = entry["width"], entry["n_inputs"]
     if width not in (8, 16, 32, 64, 128, 256, 512):
         return f"largeur invalide : {width}"
-    if n_inputs not in (1, 2):
+    if not isinstance(n_inputs, int) or isinstance(n_inputs, bool) \
+            or not 1 <= n_inputs <= 6:
         return f"arité invalide : {n_inputs}"
     consts = entry["consts"]
     if not isinstance(consts, list) or not consts:
@@ -184,9 +185,9 @@ def _validate_entry(entry):
     rng = random.Random(0xAE51 ^ (len(str(entry["id"])) * 131))
     tests = []
     for _ in range(24):
-        tests.append((rng.getrandbits(width),
-                      rng.getrandbits(width) if n_inputs == 2 else 0))
-    tests += [(0, 0), (mask, mask), (1, mask), (mask, 1)]
+        tests.append(tuple(rng.getrandbits(width) for _ in range(n_inputs)))
+    tests += [(0,) * n_inputs, (mask,) * n_inputs, (1,) + (0,) * (n_inputs - 1),
+              (mask,) + (0,) * (n_inputs - 1)]
     try:
         got = prog_on_tests([tuple(i) for i in entry["cand"]], consts,
                             n_inputs, tests, width)

@@ -30,7 +30,7 @@ from ir import (MASK, SHIFTS, SELECT, OPS, SIMD_OPS, COMMUTATIVE_ALL,
 MAX_NODES = 6000
 MAX_ROUNDS = 12
 RULES_VERSION = "v18-rules-2"
-IR_SEMANTICS_VERSION = "v15-ir-sem-2"
+IR_SEMANTICS_VERSION = "v16-conv-sem-1"
 MAX_RULES = 512
 SEMANTIC_POINTS = 32
 SEMANTIC_MAX_PAIRS = 24
@@ -101,9 +101,8 @@ class EGraph:
     def from_ir(self, prog, consts, n_inputs, width=None):
         width = self.width if width is None else width
         self.n_inputs = n_inputs
-        regs = [self.add(("var", 0))]
-        if n_inputs == 2:
-            regs.append(self.add(("var", 1)))
+        # 0.4.1 : arité quelconque (1..6) — un e-node `var i` par entrée.
+        regs = [self.add(("var", i)) for i in range(n_inputs)]
         for c in consts:
             regs.append(self.add(("const", c & self.mask)))
         for inst in prog:

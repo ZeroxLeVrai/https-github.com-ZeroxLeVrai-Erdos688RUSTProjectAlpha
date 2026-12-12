@@ -12,7 +12,7 @@ import threading
 from ir import (ICMPS, MASK, OPS, SHIFTS, SELECT, SIMD_OPS, mask_for,
                 shift_amt, op_cost, prog_cost, prog_to_lean)
 
-IR_SEMANTICS_VERSION = "v15-ir-sem-2"
+IR_SEMANTICS_VERSION = "v16-conv-sem-1"
 COST_MODEL_VERSION = "v13-unit-mul5-v1"
 _IO_LOCK = threading.RLock()
 
@@ -152,6 +152,8 @@ def build_entry(name, spec_prog, spec_consts, cand_prog, cand_consts, n_inputs,
     return {"name": name, "prog": [list(p) for p in cand_prog], "consts": list(cand_consts),
             "cost": cost if cost is not None else prog_cost(cand_prog), "lean": lean_code,
             "lean_sha": hashlib.sha256(lean_code.encode()).hexdigest(),
+            "cert_sha": cert_sha(lean_code, cand_prog, cand_consts,
+                                 cost if cost is not None else prog_cost(cand_prog)),
             "ir_semantics_version": IR_SEMANTICS_VERSION, "cost_model_version": COST_MODEL_VERSION,
             "proof_status": "LEAN_OK", "n_inputs": n_inputs, "width": width,
             # Mode de RECHERCHE du run producteur ("fast"/"exhaustive") —
@@ -162,7 +164,25 @@ def build_entry(name, spec_prog, spec_consts, cand_prog, cand_consts, n_inputs,
             "spec_prog": [list(p) for p in spec_prog], "spec_consts": list(spec_consts)}
 
 
-def lookup(fp, name, spec_prog, spec_consts, n_inputs, verify_fn, width=64):
+def cert_sha(lean_code, prog, consts, cost):
+    """Signature d'intégrité du certificat stocké (mode --trust-cache) :
+    SHA-256 sur (preuve Lean, programme, constantes, coût). Une entrée sans
+    signature — ou dont la signature ne colle plus — est toujours re-jouée
+    par Lean (comportement par défaut inchangé)."""
+    import hashlib
+    payload = json.dumps({
+        "lean": lean_code or "",
+        "prog": [list(p) for p in prog],
+        "consts": list(consts),
+        "cost": cost,
+        "ir_semantics_version": IR_SEMANTICS_VERSION,
+        "cost_model_version": COST_MODEL_VERSION,
+    }, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def lookup(fp, name, spec_prog, spec_consts, n_inputs, verify_fn, width=64,
+           trust=False):
     try:
         expected_fp = fingerprint(spec_prog, spec_consts, n_inputs, width)
     except Exception:
@@ -222,6 +242,20 @@ def lookup(fp, name, spec_prog, spec_consts, n_inputs, verify_fn, width=64):
     import hashlib
     if hashlib.sha256(rebuilt.encode()).hexdigest() != entry.get("lean_sha"):
         return reject()
+    # 0.4.1 — mode « confiance disque optionnelle » (--trust-cache) : une
+    # entrée PORTANT une signature cert_sha valide est servie SANS re-jouer
+    # Lean (< 5 ms au lieu de ~0,9 s par bloc). La re-vérification Lean
+    # reste le DÉFAUT ; le trust exige une signature sur (preuve, prog,
+    # consts, coût, versions) et est ignoré en mode strict TCB. Sans
+    # signature ou en cas de divergence : re-joue Lean, comme avant.
+    if trust and entry.get("cert_sha") is not None:
+        expected = cert_sha(rebuilt, [tuple(p) for p in prog], consts,
+                            entry.get("cost"))
+        if expected == entry["cert_sha"]:
+            entry["lean"] = rebuilt
+            entry["replay_s"] = 0.0
+            entry["trusted"] = True
+            return entry
     import tempfile
     path = os.path.join(tempfile.gettempdir(), f"aegis_cache_{fp[:12]}.lean")
     status, _info, dt = verify_fn(rebuilt, path, n_inputs)

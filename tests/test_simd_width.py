@@ -19,7 +19,8 @@ for _p in (AEGIS, ROOT):
         sys.path.insert(0, _p)
 
 from ir import (MASK, MASK128, SIMD_L32, SIMD_H32, ir_eval, parse_spec_ir,
-                prog_on_tests, prog_to_lean, simd_lane_mask)  # noqa: E402
+                prog_on_tests, prog_to_lean, simd_lane_mask,
+                simd_width_ok)  # noqa: E402
 
 HAVE_LEAN = shutil.which("lean") is not None
 try:
@@ -172,6 +173,88 @@ class TestWidthLeanProofs(unittest.TestCase):
                 ("xor", 11, 10, 0, 0)] # 12
         cand = [("vadd32", 0, 1, 0, 0)]
         self._prove(spec, cand, consts, [0, 1], 2, 128, "v15_vadd_swar")
+
+
+class TestLaneSynth041(unittest.TestCase):
+    """0.4.1 (roadmap 8) — vpshufb 256/512 par blocs 128 bits + synthèse
+    SIMD multi-instructions par voies (propose_lane_seq)."""
+
+    def test_vpshufb_wide_is_per_128_lane(self):
+        from ir import MASK128
+        idx = (0x0F0E0D0C0B0A09080706050403020100
+               | (0x000102030405060708090A0B0C0D0E0F0 << 128))
+        a = RNG.getrandbits(256)
+        got = ir_eval("vpshufb", a, idx, 0, 256)
+        lo = ir_eval("vpshufb", a & int(MASK128), idx & int(MASK128), 0, 128)
+        hi = ir_eval("vpshufb", (a >> 128) & int(MASK128),
+                     (idx >> 128) & int(MASK128), 0, 128)
+        self.assertEqual(got, (hi << 128) | lo)
+        self.assertTrue(simd_width_ok("vpshufb", 256))
+        self.assertTrue(simd_width_ok("vpshufb", 512))
+        self.assertFalse(simd_width_ok("vpshufb", 64))
+        self.assertFalse(simd_width_ok("vpmovmskb", 256))
+
+    def test_vpshufb_wide_lean_emission_per_lane(self):
+        from ir import MASK128
+        mask = 0x0F | (0x0F << 128)
+        code = prog_to_lean([("vpshufb", 0, 1, 0, 0)], [mask], 1, width=256)
+        self.assertIn("extractLsb' 248 8", code)
+        code128 = prog_to_lean([("vpshufb", 0, 1, 0, 0)],
+                               [mask & int(MASK128)], 1, width=128)
+        self.assertIn("extractLsb' 120 8", code128)
+        self.assertNotIn("extractLsb' 128", code128)
+
+    def test_vpshufb_simd_emission(self):
+        from emit_simd import emit_simd_c, emit_simd_rust
+        from ir import MASK128
+        mask = 0x0F | (0x0F << 128)
+        res = {"status": "PROVED", "width": 256, "hypotheses": [],
+               "prog": [("vpshufb", 0, 1, 0, 0)], "consts": [mask],
+               "lean": "cert"}
+        c = emit_simd_c(res, 1)
+        self.assertIn("_mm256_shuffle_epi8(x, c0)", c)
+        rs = emit_simd_rust(res, 1)
+        self.assertIn("_mm256_shuffle_epi8(x, c0)", rs)
+        res128 = dict(res, width=128, consts=[mask & int(MASK128)])
+        rs128 = emit_simd_rust(res128, 1)
+        self.assertIn("_mm_shuffle_epi8(x, c0)", rs128)
+        self.assertIn("ssse3", rs128)
+
+    def test_lane_seq_multi_instruction_256(self):
+        from lut3_synth import propose_lane_seq, _pshufb_rot_mask
+        spec = [("vshl32", 0, 4, 0, 0), ("xor", 5, 1, 0, 0)]
+        r = propose_lane_seq(spec, [0, 1, 4], 2, width=256)
+        self.assertEqual(
+            r, ([("vshl32", 0, 2, 0, 0), ("vxor256", 3, 1, 0, 0)], [4], 2))
+        r2 = propose_lane_seq([("vpshufb", 0, 2, 0, 0)],
+                              [_pshufb_rot_mask(8, 2)], 2, width=256)
+        self.assertIsNotNone(r2)
+        self.assertEqual(r2[0], [("vpshufb", 0, 2, 0, 0)])
+
+    def test_lane_seq_generic_widths(self):
+        from lut3_synth import propose_lane_seq
+        self.assertEqual(
+            propose_lane_seq([("vadd32", 0, 1, 0, 0)], [0, 1], 2, width=512),
+            ([("vadd32", 0, 1, 0, 0)], [], 1))
+        self.assertEqual(
+            propose_lane_seq([("xor", 0, 1, 0, 0)], [0, 1], 2, width=512),
+            ([("vxor512", 0, 1, 0, 0)], [], 1))
+        self.assertEqual(
+            propose_lane_seq([("vadd32", 0, 1, 0, 0)], [0, 1], 2, width=128),
+            ([("vadd32", 0, 1, 0, 0)], [], 1))
+
+    def test_lane_seq_rejects_cross_lane_specs(self):
+        """Fail-closed : un add scalaire (retenu inter-voies) ou un shl
+        scalaire (bits traversant les frontières de voies 32) n'est JAMAIS
+        remplacé par une séquence par voies."""
+        from lut3_synth import propose_lane_seq
+        self.assertIsNone(
+            propose_lane_seq([("add", 0, 1, 0, 0)], [0, 1], 2, width=256))
+        self.assertIsNone(
+            propose_lane_seq([("shl", 0, 4, 0, 0), ("xor", 5, 1, 0, 0)],
+                             [0, 1, 4], 2, width=256))
+        self.assertIsNone(propose_lane_seq([("add", 0, 1, 0, 0)], [0, 1],
+                                           3, width=256))
 
 
 if __name__ == "__main__":

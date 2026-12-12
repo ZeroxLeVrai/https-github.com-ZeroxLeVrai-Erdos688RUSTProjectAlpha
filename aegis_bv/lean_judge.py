@@ -16,7 +16,7 @@ import re
 import subprocess
 import time
 
-from ir import LeanConfig  # noqa: F401  (ré-export : source de vérité unique)
+from ir import LeanConfig, input_names  # noqa: F401  (ré-export : source de vérité unique)
 
 LEAN_VERSION = "leanprover/lean4:v4.28.0"
 PROOF_WIDTHS = (8, 16, 32, 64, 128)
@@ -25,6 +25,17 @@ AXIOMS_ALLOWED = {"propext", "Classical.choice", "Quot.sound",
                   "Lean.ofReduceBool", "Lean.trustCompiler"}
 
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*\Z")
+
+
+def _lean_sig(arity, width):
+    """Signature Lean d'un théorème — arité quelconque 1..6 (x, y, z, t, u, v).
+    Arités 1 et 2 : sortie identique aux versions antérieures (lean_sha cache)."""
+    names = input_names(arity)
+    return " ".join(f"({n} : BitVec {width})" for n in names)
+
+
+def _lean_call(name, arity):
+    return f"{name}_cand " + " ".join(input_names(arity))
 
 
 def _validate_name(name):
@@ -108,6 +119,14 @@ _NAT_SIMP = ("BitVec.toNat_udiv, BitVec.toNat_umod, BitVec.toNat_mul, "
              "Nat.shiftRight_eq_div_pow, Nat.reducePow, Nat.reduceMod, "
              "Nat.or_self")
 
+# 0.4.1 — chemin « ring » (const_mul) : les chaînes de multiplication par
+# constante (x*315 → shl/add/sub) sont des identités LINÉAIRES sur Z/2^w.
+# Le bit-blasting SAT de bv_decide y passe ~71 s à 64 bits là où le transfert
+# toNat + l'arithmétique linéaire `omega` (Presburger, même moteur que le
+# chemin nat constdiv) tranchent en ~1 s. Échec omega → escalade bv_decide
+# (fail-closed inchangé : seul Lean accepte le statut OK).
+_RING_SIMP = _NAT_SIMP + ", BitVec.toNat_shiftLeft, Nat.shiftLeft_eq"
+
 _LIT_BV_RE = re.compile(r"\((\d+) : BitVec (\d+)\)")
 # multiplicateur du mulhu : littéral OU `(BitVec.ofNat w M).toNat` (forme
 # émise pour les candidats urem, où le magic est référencé par registre)
@@ -124,8 +143,26 @@ def _natize(lean):
     return _LIT_BV_RE.sub(r"(BitVec.ofNat \2 \1)", lean)
 
 
+_MUL_LIT_RES = (re.compile(r"\*\s*\(?\d"), re.compile(r"\d\)?\s*\*"))
+
+
+def _is_const_mul_pair(targ, cand):
+    """True si (spec, candidat) est une identité de multiplication par
+    constante : la spec contient une multiplication LITTÉRALE (x * C), le
+    candidat n'en contient aucune (chaîne shl/add/sub) et aucun côté ne
+    relève du chemin nat (division, reste, mulhu)."""
+    if "/" in targ or "%" in targ or "toNat" in targ:
+        return False
+    if "/" in cand or "%" in cand or "toNat" in cand:
+        return False
+    if "*" not in targ or "*" in cand:
+        return False
+    return any(rx.search(targ) for rx in _MUL_LIT_RES)
+
+
 def _needs_nat_proof(targ, cand):
-    return "/" in targ or "%" in targ or ".toNat *" in cand
+    return ("/" in targ or "%" in targ or ".toNat *" in cand
+            or _is_const_mul_pair(targ, cand))
 
 
 def _auto_strip_terms(cand_nat):
@@ -155,6 +192,12 @@ def _auto_strips(cand_nat):
     return lines
 
 
+def _bound_name(k):
+    """Nom du `have` de borne : `hlt` pour la 1re entrée (compat octet),
+    `hlt2`, `hlt3`, … pour les suivantes."""
+    return "hlt" if k == 0 else f"hlt{k + 1}"
+
+
 def _aux_thms(name, sig, width, arity, cand_nat):
     """P0.1 piste (c) : chaque strip `have hstN := by omega` devient un
     THÉORÈME AUXILIAIRE EXPORTÉ. POURQUOI : « kernel deep recursion
@@ -167,11 +210,13 @@ def _aux_thms(name, sig, width, arity, cand_nat):
     des petits morceaux. Mécaniquement sûr : chaque auxiliaire reste une
     preuve `omega` complète, aucun axiome ajouté."""
     out = []
+    names = input_names(arity)
     for i, (var, mul, div) in enumerate(_auto_strip_terms(cand_nat)):
-        if arity == 2 and var == "y":
-            aux_sig = f"{sig} (hlt : y.toNat < 2 ^ {width})"
+        if var in names:
+            bound = f"{var}.toNat < 2 ^ {width}"
         else:
-            aux_sig = f"{sig} (hlt : x.toNat < 2 ^ {width})"
+            bound = f"x.toNat < 2 ^ {width}"
+        aux_sig = f"{sig} (hlt : {bound})"
         t = f"({var}.toNat * {mul} / {div})"
         out.append(f"theorem {name}_hst{i}_aux {aux_sig} :\n"
                    f"    {t} % {div} = {t} := by omega\n")
@@ -180,25 +225,25 @@ def _aux_thms(name, sig, width, arity, cand_nat):
 
 def _nat_thm(name, sig, call_c, call_t, width, arity, cand_nat, nat_facts,
              mode="nat"):
-    block = [f"  have hlt : x.toNat < 2 ^ {width} := x.isLt"]
-    if arity == 2:
-        block.append(f"  have hlt2 : y.toNat < 2 ^ {width} := y.isLt")
+    names = input_names(arity)
+    block = [f"  have {_bound_name(k)} : {n}.toNat < 2 ^ {width} := {n}.isLt"
+             for k, n in enumerate(names)]
     if mode == "split":
         # P0.1 (c) : strips prouvés par auxiliaires exportés (cf. _aux_thms).
         for i, (var, _mul, _div) in enumerate(_auto_strip_terms(cand_nat)):
-            if arity == 2 and var == "y":
-                block.append(f"  have hst{i} := {name}_hst{i}_aux y hlt2")
-            else:
-                block.append(f"  have hst{i} := {name}_hst{i}_aux x hlt")
+            k = names.index(var) if var in names else 0
+            block.append(f"  have hst{i} := {name}_hst{i}_aux "
+                         f"{names[k]} {_bound_name(k)}")
             block.append(f"  try rw [hst{i}]")
     else:
         block.extend(_auto_strips(cand_nat))
     block.extend("  " + ln for fact in (nat_facts or [])
                  for ln in fact.splitlines())
     block.append("  try omega")
+    simp_set = _RING_SIMP if mode == "ring" else _NAT_SIMP
     lines = [f"theorem {name} {sig} : {call_c} = {call_t} := by",
              "  apply BitVec.eq_of_toNat_eq",
-             f"  simp only [{name}_cand, {name}_targ, {_NAT_SIMP}]",
+             f"  simp only [{name}_cand, {name}_targ, {simp_set}]",
              # all_goals : simp peut clore le but seul (x/8 → x >>> 3) — un
              # `have` hors but leverait « No goals » (diag passe 11, div8).
              "  all_goals"]
@@ -217,15 +262,18 @@ def build_lean(name, target_lean, cand_lean, arity, width=64, boost=False,
     strips en théorèmes auxiliaires exportés — contourne « kernel deep
     recursion »), "bv" (piste (b) : chemin nat ignoré, bv_decide direct
     renforcé — peut exploser sur le produit 2w bits, mais tenté
-    honnêtement). Aucun mode n'affaiblit le fail-closed : #print axioms
+    honnêtement), "ring" (0.4.1 : transfert toNat + omega pour les
+    identités de multiplication par constante — cf. _RING_SIMP). Aucun
+    mode n'affaiblit le fail-closed : #print axioms
     est émis dans tous les cas."""
     _validate_name(name)
-    sig = f"(x : BitVec {width})" if arity == 1 else f"(x y : BitVec {width})"
-    call_c = f"{name}_cand x" if arity == 1 else f"{name}_cand x y"
-    call_t = f"{name}_targ x" if arity == 1 else f"{name}_targ x y"
+    sig = _lean_sig(arity, width)
+    call_c = _lean_call(name, arity)
+    call_t = _lean_call(name, arity).replace("_cand", "_targ")
     if nat_mode != "bv" and (nat_facts or _needs_nat_proof(target_lean,
                                                            cand_lean)):
-        mode = nat_mode or "nat"
+        mode = nat_mode or ("ring" if _is_const_mul_pair(target_lean,
+                                                         cand_lean) else "nat")
         targ_n, cand_n = _natize(target_lean), _natize(cand_lean)
         d_targ = f"def {name}_targ {sig} : BitVec {width} := {targ_n}"
         d_cand = f"def {name}_cand {sig} : BitVec {width} := {cand_n}"
@@ -244,23 +292,31 @@ def build_lean(name, target_lean, cand_lean, arity, width=64, boost=False,
             + f"\n#print axioms {name}\n")
 
 
-def build_polymorphic_lean(name, target_lean, cand_lean, arity):
-    """B5 : tentative de théorème GÉNÉRIQUE ∀ (w : Nat).
+def build_polymorphic_lean(name, target_lean, cand_lean, arity, mode="bv"):
+    """B5 : théorème GÉNÉRIQUE ∀ (w : Nat).
 
-    Les expressions doivent être indépendantes de la largeur (aucune constante
-    littérale dépendant de w). `bv_decide` ne sait pas traiter une largeur
-    symbolique : cette tentative ÉCHOUE le plus souvent — c'est attendu et
-    rapporté honnêtement par certify_polymorphic (jamais converti en succès).
+    mode="bv" (défaut) : bv_decide — échoue le plus souvent sur largeur
+    symbolique (attendu, rapporté honnêtement par certify_polymorphic).
+    mode="ring" (0.4.1) : transfert toNat + tactiques ALGÉBRIQUES (omega /
+    simp) pour les identités indépendantes de la largeur (add/sub/shl/mul
+    par constante) — là où Minotaur/Alive2-Z3 re-prouvent largeur par
+    largeur. omega ne tranche pas `x % 2 ^ w` symbolique : simp peut
+    clore seul, sinon le mode échoue honnêtement (jamais converti en OK).
     """
     _validate_name(name)
-    sig = f"(w : Nat) (x : BitVec w)" if arity == 1 \
-        else f"(w : Nat) (x y : BitVec w)"
-    call_c = f"{name}_cand w x" if arity == 1 else f"{name}_cand w x y"
-    call_t = f"{name}_targ w x" if arity == 1 else f"{name}_targ w x y"
+    sig = " ".join(["(w : Nat)"] + [f"({n} : BitVec w)"
+                                    for n in input_names(arity)])
+    call_c = f"{name}_cand w " + " ".join(input_names(arity))
+    call_t = f"{name}_targ w " + " ".join(input_names(arity))
     d_targ = f"def {name}_targ {sig} : BitVec w := {target_lean}"
     d_cand = f"def {name}_cand {sig} : BitVec w := {cand_lean}"
-    thm = (f"theorem {name} {sig} : {call_c} = {call_t} := by\n"
-           f"simp only [{name}_cand, {name}_targ] <;> bv_decide\n")
+    if mode == "ring":
+        thm = (f"theorem {name} {sig} : {call_c} = {call_t} := by\n"
+               f"  apply BitVec.eq_of_toNat_eq\n"
+               f"  simp only [{name}_cand, {name}_targ, {_RING_SIMP}] <;> omega\n")
+    else:
+        thm = (f"theorem {name} {sig} : {call_c} = {call_t} := by\n"
+               f"simp only [{name}_cand, {name}_targ] <;> bv_decide\n")
     return (LEAN_HEADER + "\n" + d_targ + "\n" + d_cand + "\n" + thm
             + f"\n#print axioms {name}\n")
 
@@ -299,11 +355,12 @@ def build_suite(entries, width=64, boost=False, nat_mode=None):
         facts = meta.get("nat_facts") if isinstance(meta, dict) else None
         comment = meta if isinstance(meta, str) else \
             str(meta.get("comment", "batch"))
-        sig = f"(x : BitVec {width})" if arity == 1 else f"(x y : BitVec {width})"
-        call_c = f"{name}_cand x" if arity == 1 else f"{name}_cand x y"
-        call_t = f"{name}_targ x" if arity == 1 else f"{name}_targ x y"
+        sig = _lean_sig(arity, width)
+        call_c = _lean_call(name, arity)
+        call_t = _lean_call(name, arity).replace("_cand", "_targ")
         if is_nat[i]:
-            mode = nat_mode or "nat"
+            mode = nat_mode or ("ring" if _is_const_mul_pair(targ, cand)
+                                else "nat")
             targ_n, cand_n = _natize(targ), _natize(cand)
             aux = _aux_thms(name, sig, width, arity, cand_n) \
                 if mode == "split" else ""
@@ -351,11 +408,24 @@ def _extract_var(text, var):
 
 
 def extract_cex(text, arity):
-    x = _extract_var(text, "x")
-    if x is None:
+    """Contre-exemple Lean → n-uplet d'entrées. Les entrées non imprimées
+    par Lean sont à 0 (point de test valide — la banque de CEX n'est qu'un
+    accélérateur de recherche, jamais un oracle)."""
+    names = input_names(arity) if isinstance(arity, int) and 1 <= arity <= 6 \
+        else ["x", "y"][:max(1, arity)]
+    vals = []
+    for n in names:
+        v = _extract_var(text, n)
+        if v is None:
+            break
+        vals.append(v)
+    if not vals:
         return None
-    y = _extract_var(text, "y") if arity == 2 else 0
-    return (x, y or 0)
+    while len(vals) < arity:
+        vals.append(0)
+    if arity == 1:
+        vals.append(0)
+    return tuple(vals)
 
 
 def run_lean(lean_code, path, arity=1, keep=False, timeout=300):
@@ -391,7 +461,7 @@ def run_lean(lean_code, path, arity=1, keep=False, timeout=300):
     if cex is not None:
         return ("CEX", cex, dt)
     if r.returncode != 0 or "error" in low:
-        return ("FAIL", out[-800:], dt)
+        return ("FAIL", out[-3500:], dt)
     ok, bad = audit_axioms(out)
     if not ok:
         return ("FAIL", "audit axiomes : " + str(bad)[:300], dt)
@@ -423,12 +493,19 @@ def certify_ex(name, target_lean, cand_lean, arity, path=None, timeout=300,
     nat = _needs_nat_proof(target_lean, cand_lean)
 
     env = os.environ.get("AEGIS_PROOF_MODE", "").strip().lower()
-    if env in ("nat", "split", "bv"):
+    if env in ("nat", "split", "bv", "ring"):
         proof_mode = env
 
     if nat:
-        chain = [proof_mode] if proof_mode in ("nat", "split", "bv") \
-            else ["nat", "split", "bv"]
+        const_mul_pair = _is_const_mul_pair(target_lean, cand_lean)
+        if proof_mode in ("nat", "split", "bv", "ring"):
+            chain = [proof_mode]
+        elif const_mul_pair:
+            # 0.4.1 : identité de multiplication par constante — omega/ring
+            # d'abord (~1 s), bv_decide en repli (~71 s à 64 bits).
+            chain = ["ring", "bv"]
+        else:
+            chain = ["nat", "split", "bv"]
         last = (None, None, 0.0, None)
         for mode in chain:
             st, info, dt = run_lean(
@@ -498,6 +575,27 @@ def certify_polymorphic(name, target_lean, cand_lean, arity, path=None, timeout=
                     path, arity, timeout=timeout)
 
 
+def certify_polymorphic_ex(name, target_lean, cand_lean, arity, path=None,
+                           timeout=180):
+    """B5/0.4.1 : preuve paramétrique ∀ (w : Nat) avec escalade honnête —
+    d'abord algébrique (transfert toNat + omega, mode "ring"), puis
+    bv_decide. Retourne (status, info, mode). Aucun OK sans Lean : un mode
+    n'est retenu que si Lean l'a réellement accepté (audit #print axioms
+    inclus)."""
+    if path is None:
+        path = os.path.join(os.getcwd(), f"aegis_poly_{name}.lean")
+    last = (None, None, None)
+    for mode in ("ring", "bv"):
+        st, info, dt = run_lean(
+            build_polymorphic_lean(name, target_lean, cand_lean, arity,
+                                   mode=mode),
+            path, arity, timeout=timeout)
+        if st == "OK":
+            return st, info, mode
+        last = (st, info, mode)
+    return last
+
+
 def certify_widths(name, target_for, cand_for, arity, widths=PROOF_WIDTHS,
                    dirpath=None, timeout=180):
     """B5 : prouve la règle sur chaque largeur ; rend la LISTE prouvée.
@@ -546,7 +644,7 @@ def _run_batch_lean(code, path, timeout, names):
     out = (r.stdout or "") + "\n" + (r.stderr or "")
     if r.returncode != 0 or re.search(
             r"(?im)^\s*(?:error|fatal error):", out):
-        reason = f"Lean returncode={r.returncode}: {out[-700:]}"
+        reason = f"Lean returncode={r.returncode}: {out[-3500:]}"
         return {n: ("FAIL", reason, dt) for n in names}
     if "sorryAx" in out:
         return {n: ("FAIL", "sorryAx détecté dans la sortie Lean", dt)

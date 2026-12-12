@@ -163,3 +163,96 @@ def propose_swar(spec_prog, consts, n_inputs, width=128):
         if ok:
             return [cand], [0, 1], 1
     return None
+
+
+# ── 0.4.1 — synthèse SIMD MULTI-INSTRUCTIONS par voies (roadmap 8) ──
+# Séquences par voie 32 bits (vshl32 + vxor/vadd/vsub, vpshufb) tileées
+# sur 4/8/16 voies (128/256/512). Générateur uniquement : les oracles du
+# pipeline (diff_check puis juge Lean 4 bv_decide en BitVec <width>)
+# re-prouvent tout candidat ; aucune identité n'est supposée.
+
+_LANE_VALS = (0x00000000, 0x00000001, 0xFFFFFFFF, 0x80000000,
+              0x7FFFFFFF, 0xAAAAAAAA, 0x55555555, 0xDEADBEEF)
+_LANE_SHIFTS = (1, 2, 3, 4, 7, 8, 16, 24)
+_XOR_AT = {128: "vxor128", 256: "vxor256", 512: "vxor512"}
+
+
+def _pshufb_rot_mask(rot, lanes128):
+    """Masque vpshufb d'une rotation d'octets de `rot` par bloc 128 bits
+    (répliqué identiquement dans chaque lane 128, sémantique AVX2+)."""
+    lane = sum(((i + rot) & 15) << (8 * i) for i in range(16))
+    return sum(lane << (128 * k) for k in range(lanes128))
+
+
+def _lane_cands(width):
+    """Séquences candidates multi-instructions par voie 32 bits.
+
+    Register map (n_inputs=2) : 0=x, 1=y, puis constantes candidates,
+    puis temporaires. Chaque séquence porte ses propres constantes.
+    """
+    x, y = 0, 1
+    xor = _XOR_AT[width]
+    lanes128 = width // 128
+    out = []
+    for cand in ([("vadd32", x, y, 0, 0)], [("vsub32", x, y, 0, 0)],
+                 [(xor, x, y, 0, 0)]):
+        out.append((cand, []))
+    for rot in range(1, 16):
+        mask = _pshufb_rot_mask(rot, lanes128)
+        out.append(([("vpshufb", x, 2, 0, 0)], [mask]))
+        out.append(([("vpshufb", y, 2, 0, 0)], [mask]))
+        out.append(([("vpshufb", x, 2, 0, 0), (xor, 3, y, 0, 0)], [mask]))
+        out.append(([("vpshufb", x, 2, 0, 0), ("vadd32", 3, y, 0, 0)], [mask]))
+    for s in _LANE_SHIFTS:
+        for op in (xor, "vadd32", "vsub32"):
+            out.append(([("vshl32", x, 2, 0, 0), (op, 3, y, 0, 0)], [s]))
+            out.append(([("vshl32", y, 2, 0, 0), (op, x, 3, 0, 0)], [s]))
+        for op in (xor, "vadd32", "vsub32"):
+            out.append(([(op, x, y, 0, 0), ("vshl32", 3, 2, 0, 0)], [s]))
+    return out
+
+
+def _lane_probe_points(width):
+    """Points de sonde déterministes : voies uniformes (couvrent les cas
+    sans report de retenue) ET voies mêlées (démasquent toute dépendance
+    inter-voies : retenu traversante, remaniement global, ...)."""
+    n_lanes = width // 32
+    pts = []
+    for i in range(len(_LANE_VALS)):
+        pts.append((_LANE_VALS[i], _LANE_VALS[(i + 3) % len(_LANE_VALS)]))
+    xs = sum(_LANE_VALS[i % len(_LANE_VALS)] << (32 * i)
+             for i in range(n_lanes))
+    ys = sum(_LANE_VALS[(len(_LANE_VALS) - 1 - (i % len(_LANE_VALS)))]
+             << (32 * i) for i in range(n_lanes))
+    ys2 = sum(_LANE_VALS[(i * 5 + 2) % len(_LANE_VALS)] << (32 * i)
+              for i in range(n_lanes))
+    pts.append((xs, ys))
+    pts.append((xs, ys2))
+    pts.append((ys, xs))
+    return pts
+
+
+def propose_lane_seq(spec_prog, consts, n_inputs, width=256):
+    """0.4.1 (roadmap 8) : séquences SIMD multi-instructions par voies.
+
+    Énumère de petites séquences par voie 32 bits (1 à 2 instructions :
+    vshl32 + vxor/vadd32/vsub32, vpshufb rotation d'octets) tileées sur
+    les 4/8/16 voies de la largeur cible, et ne PROPOSE un candidat que
+    si l'égalité extensionnelle tient sur des sondes à voies uniformes ET
+    mêlées. Les oracles du pipeline re-prouvent le candidat en
+    BitVec <width> (étage `logic` : diff_check puis Lean 4 bv_decide) —
+    générateur uniquement, jamais un juge.
+    """
+    if width not in (128, 256, 512) or n_inputs != 2 or not spec_prog:
+        return None
+    pts = _lane_probe_points(width)
+    spec_at = [_eval_at(spec_prog, consts, n_inputs, [x, y], width)
+               for (x, y) in pts]
+    for prog, cconsts in _lane_cands(width):
+        try:
+            if all(_eval_at(prog, cconsts, 2, [x, y], width) == want
+                   for (x, y), want in zip(pts, spec_at)):
+                return prog, list(cconsts), len(prog)
+        except (ValueError, KeyError, IndexError):
+            continue
+    return None

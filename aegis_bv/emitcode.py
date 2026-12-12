@@ -57,8 +57,11 @@ def _check(res, width, n_inputs):
         raise EmitRefused("export refusé : programme ou constantes absents")
     if width not in SCALAR_WIDTHS:
         raise EmitRefused(f"largeur non supportée : {width}")
-    if n_inputs not in (1, 2):
-        raise EmitRefused(f"arité non supportée : {n_inputs}")
+    from ir import input_names
+    try:
+        input_names(n_inputs)
+    except ValueError:
+        raise EmitRefused(f"arité non supportée : {n_inputs} (1..6)")
     n_base = n_inputs + len(consts)
     for k, inst in enumerate(prog):
         op = inst[0]
@@ -107,7 +110,7 @@ def _header(res, width, lang):
     lean = res.get("lean") or ""
     sha = hashlib.sha256(lean.encode("utf-8")).hexdigest()
     lines = [
-        "Aegis-bv V20 — code généré depuis un programme IR prouvé Lean 4.",
+        "Aegis-bv 0.4.1 — code généré depuis un programme IR prouvé Lean 4.",
         "STATUT : PROVED (bv_decide + audit d'axiomes en liste blanche).",
         f"Coût : {res.get('spec_cost')} -> {res.get('cost')}    "
         f"Latence abstraite : {res.get('spec_latency')} -> {res.get('latency')}",
@@ -150,10 +153,12 @@ def emit_c(res, n_inputs, name="aegis_opt", width=64):
             "                 + (p10 & 0xFFFFFFFFULL);\n"
             "    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);\n"
             "}\n")
-    args = f"{T} x" + (f", {T} y" if n_inputs == 2 else "")
+    from ir import input_names
+    inames = input_names(n_inputs)
+    args = ", ".join(f"{T} {n}" for n in inames)
     used = _const_uses(prog, consts, n_inputs)
     body = [f"    const {T} c{k} = {lit(consts[k] & mask)};" for k in sorted(used)]
-    names = ["x"] + (["y"] if n_inputs == 2 else [])
+    names = list(inames)
     names += [f"c{k}" for k in range(len(consts))]
     for k, inst in enumerate(prog):
         op, r1, r2, r3 = inst[0], inst[1], inst[2], inst[3]
@@ -219,11 +224,13 @@ def emit_rust(res, n_inputs, name="aegis_opt", width=64):
     mask = (1 << width) - 1
     sign = 1 << (width - 1)
     T, S = _RTYPE[width], _RSIGN[width]
-    args = f"x: {T}" + (f", y: {T}" if n_inputs == 2 else "")
+    from ir import input_names
+    inames = input_names(n_inputs)
+    args = ", ".join(f"{n}: {T}" for n in inames)
     used = _const_uses(prog, consts, n_inputs)
     body = ["    #![allow(unused_variables, clippy::all)]"]
     body += [f"    let c{k}: {T} = {consts[k] & mask}{T};" for k in sorted(used)]
-    names = ["x"] + (["y"] if n_inputs == 2 else [])
+    names = list(inames)
     names += [f"c{k}" for k in range(len(consts))]
     for k, inst in enumerate(prog):
         op, r1, r2, r3 = inst[0], inst[1], inst[2], inst[3]

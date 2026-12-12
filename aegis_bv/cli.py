@@ -494,7 +494,6 @@ def main(argv=None):
                          "prouvés OK par Lean ; fail-closed sinon")
     ap.add_argument("--prove-optimal", action="store_true",
                     help="V21.3 : optimalité SCOPÉE (jamais absolue)")
-    ap.add_argument("--mine-rules", action="store_true")
     ap.add_argument("--export-rules", default=None, metavar="DIR")
     ap.add_argument("--ll-flags", action="store_true",
                     help="V21.3 : nsw/nuw/exact + diamants (preuve CONDITIONNELLE)")
@@ -521,6 +520,23 @@ def main(argv=None):
                          "règle sur les largeurs 8/16/32/64 et n'enregistre "
                          "dans learned_rules.json que les largeurs réellement "
                          "prouvées OK par Lean 4 (fail-closed)")
+    ap.add_argument("--mine-rules", type=int, default=0, metavar="N",
+                    help="0.4.1 : mineur hors-ligne « Ruler/babble » — "
+                         "examine N specs engendrées, extrait les identités "
+                         "minimales non redondantes via l'e-graph puis quitte "
+                         "(hors-ligne, aucun oracle externe ; les règles "
+                         "restent UNPROVED sauf preuve Lean 4 réelle avec "
+                         "--mine-rules-prove)")
+    ap.add_argument("--mine-rules-out", default="aegis_rulepack.json",
+                    metavar="CHEMIN",
+                    help="0.4.1 : chemin du pack JSON écrit par --mine-rules "
+                         "(défaut : aegis_rulepack.json ; un pack existant "
+                         "est rechargé pour un mining incrémental)")
+    ap.add_argument("--mine-rules-prove", action="store_true",
+                    help="0.4.1 : avec --mine-rules, relance le pipeline "
+                         "COMPLET (diff_check + Bitwuzla + Lean 4) sur chaque "
+                         "candidate retenue ; seules les preuves réellement "
+                         "OK passent à LEAN_OK (fail-closed)")
     ap.add_argument("--profile", default="balanced",
                     choices=("eco", "balanced", "max", "extreme"),
                     help="V24.1 : profil de puissance — eco (2 threads, "
@@ -585,6 +601,13 @@ def main(argv=None):
     ap.add_argument("--name", default=None); ap.add_argument("--out", default=None)
     ap.add_argument("--json", default=None)
     ap.add_argument("--no-cache", action="store_true"); ap.add_argument("--fresh-cache", action="store_true")
+    ap.add_argument("--trust-cache", action="store_true",
+                    help="0.4.1 : mode confiance disque optionnelle — un "
+                         "cache hit portant une signature SHA-256 valide "
+                         "(cert_sha : preuve + programme + constantes + "
+                         "coût) est servi SANS re-jouer Lean (< 5 ms au "
+                         "lieu de ~0,9 s/bloc). Défaut : re-vérification "
+                         "Lean à chaque hit ; ignoré en --strict-tcb")
     ap.add_argument("--emit-c", default=None, metavar="CHEMIN",
                     help="V20 : exporter le programme prouvé en C99 "
                          "(fail-closed : refusé si non prouvé)")
@@ -632,6 +655,28 @@ def main(argv=None):
         print(tr("cli.sync_done", accepted=accepted, rejected=rejected,
                  path=out))
         return 0
+    # 0.4.1 : --mine-rules — mineur hors-ligne « Ruler/babble », puis
+    # sortie immédiate (jamais appelé implicitement ; aucun oracle externe
+    # sans --mine-rules-prove, et une règle UNPROVED n'est jamais applicable).
+    if args.mine_rules and args.mine_rules > 0:
+        from rulepack import export_pack, load_pack, mine_pack
+        out_path = args.mine_rules_out
+        exclude = set()
+        if os.path.isfile(out_path):
+            try:
+                exclude = {r.get("key")
+                           for r in load_pack(out_path, proved_only=False)}
+            except (OSError, ValueError, KeyError):
+                exclude = set()
+        rules, stats = mine_pack(budget_specs=args.mine_rules,
+                                 width=args.width,
+                                 prove=bool(args.mine_rules_prove),
+                                 exclude_keys=exclude)
+        export_pack(rules, out_path)
+        print(tr("cli.mine_rules_done", examined=stats["examined"],
+                 candidates=stats["candidates"], proved=stats["proved"],
+                 path=out_path))
+        return 0
     # V24.1 : plan de ressources (profil + surcharges) — borne la RECHERCHE
     # (threads, budgets), jamais les oracles. extreme active les
     # accélérateurs opt-in via l'environnement (AEGIS_KB, MULTIWIDTH, SIMD).
@@ -652,11 +697,6 @@ def main(argv=None):
         print(tr("cli.fast_exclusive")); return 2
     if args.ll_flags:
         os.environ["AEGIS_LLVM_FLAGS"] = "1"
-    if args.mine_rules:
-        from rulepack import mine
-        got = mine(verbose=True)
-        print(tr("cli.mine_rules_done", n=len(got)))
-        return 0
     if args.export_rules:
         from rulepack import load_proved_rules, export_instcombine, export_isle
         rs = load_proved_rules()
@@ -734,7 +774,8 @@ def main(argv=None):
                    proof_mode=args.proof_mode,
                    arch=getattr(args, "arch", None),
                    constant_time=bool(args.constant_time),
-                   use_lean_db=bool(args.lean_db))
+                   use_lean_db=bool(args.lean_db),
+                   trust_cache=bool(args.trust_cache))
     print(tr("cli.status_line", status=res["status"]))
     if res["status"] in ("PROVED", "CACHED", "CACHED_EXHAUSTIVE", "CANDIDATE"):
         gain = 100 * (1 - res["cost"] / spec_cost) if spec_cost else 0
@@ -795,13 +836,35 @@ def main(argv=None):
         # V24 : preuve multi-largeur en lot — uniquement après une optimisation
         # scalaire prouvée ; seules les largeurs réellement prouvées OK par
         # Lean 4 sont enregistrées (fail-closed, cf. B5).
-        from lean_judge import certify_widths
+        from lean_judge import certify_widths, certify_polymorphic_ex
         def _t_for(w):
             return prog_to_lean(spec_prog, consts, n_inputs, None, w)
         def _c_for(w):
             return prog_to_lean(res["prog"], res["consts"], n_inputs, None, w)
-        proved_ws = certify_widths(name, _t_for, _c_for, n_inputs,
-                                   widths=(8, 16, 32, 64))
+        # 0.4.1 — d'abord la preuve PARAMÉTRIQUE ∀ (w : Nat) (toNat + omega,
+        # puis bv_decide) : une seule preuve vaut pour toute largeur là où
+        # Minotaur/Alive2 re-prouvent largeur par largeur. Fail-closed :
+        # seules les preuves réellement acceptées par Lean sont enregistrées ;
+        # sans OK polymorphe, repli sur la preuve largeur par largeur (B5).
+        poly_status, _poly_info, poly_mode = certify_polymorphic_ex(
+            name, _t_for(args.width), _c_for(args.width), n_inputs)
+        proved_ws = None
+        if poly_status == "OK":
+            print(tr("cli.prove_widths_done",
+                     widths=f"∀ (w : Nat) [mode={poly_mode}]"))
+            try:
+                from egraph import record_rule
+                record_rule(name, spec_prog, consts, res["prog"], res["consts"],
+                            n_inputs, build_lean(name, _t_for(args.width),
+                                                 _c_for(args.width), n_inputs,
+                                                 width=args.width),
+                            width=args.width, widths=(8, 16, 32, 64),
+                            proof_scope="PARAMETRIC_LEAN_OK")
+            except Exception:
+                pass
+        else:
+            proved_ws = certify_widths(name, _t_for, _c_for, n_inputs,
+                                       widths=(8, 16, 32, 64))
         if proved_ws:
             try:
                 from egraph import record_rule
@@ -830,7 +893,7 @@ def main(argv=None):
     nat_mode = res.get("proof_mode")
     if "BV_BOOST_CFG" in res_lean or "acNf := true" in res_lean:
         code = build_suite(entries, args.width, boost=True)
-    elif nat_mode in ("nat", "split", "bv") and nat_mode != "nat":
+    elif nat_mode in ("nat", "split", "bv", "ring") and nat_mode != "nat":
         code = build_suite(entries, args.width, nat_mode=nat_mode)
     else:
         code = build_suite(entries, args.width)
@@ -846,7 +909,10 @@ def main(argv=None):
             # (bv_decide boost + acNf). C'est cette relance qui garantit
             # qu'un mul_315 légitime écrit son .lean et retourne 0. Le
             # statut reste honnête : jamais de OK sans preuve complète.
-            code = build_suite(entries, args.width, boost=True)
+            # 0.4.1 : nat_mode="bv" escalade AUSSI les entrées nat/ring
+            # (constdiv/constmul) vers bv_decide renforcé — dernier maillon
+            # de la chaîne d'escalade P0.1, jamais un affaiblissement.
+            code = build_suite(entries, args.width, boost=True, nat_mode="bv")
             status, info, _ = run_lean(code, tmp_path, n_inputs, keep=True)
         if status != "OK":
             print(tr("cli.artifact_refused", status=status,

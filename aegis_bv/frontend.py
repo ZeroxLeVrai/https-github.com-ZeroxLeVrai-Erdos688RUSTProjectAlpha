@@ -408,6 +408,27 @@ _LL_CONV_RE = re.compile(
     + _LL_VALUE_TYPE_RE + r")\s+(?:%([\w.]+)|(-?\d+))"
     r"\s*to\s+(?:"
     + _LL_VALUE_TYPE_RE + r")$")
+_LL_CONV_TYPE_RE = re.compile(
+    r"=\s*(zext|sext|trunc|bitcast)\s+"
+    r"(i(?:8|16|32|64|128)|<[^>]+>)\s+(?:%[\w.]+|-?\d+)"
+    r"\s*to\s+(i(?:8|16|32|64|128)|<[^>]+>)")
+
+
+def _ll_conv_types(line):
+    """(op, src_type, dst_type) d'une conversion, ou None."""
+    m = _LL_CONV_TYPE_RE.search(line)
+    if m is None:
+        return None
+    return m.group(1), m.group(2), m.group(3)
+
+
+def _ll_sext_const(v, src_w):
+    """Extension de signe d'une constante vers 64 bits."""
+    m = (1 << src_w) - 1
+    v &= m
+    if v & (1 << (src_w - 1)):
+        v -= (1 << src_w)
+    return v & MASK
 _LL_FREEZE_RE = re.compile(
     r"^%([\w.]+)\s*=\s*freeze\s+(?:"
     + _LL_VALUE_TYPE_RE
@@ -521,12 +542,35 @@ def parse_ll(text):
         m = _LL_CONV_RE.match(line)
         if m:
             dst, op, s1, c1 = m.groups()
-            if c1 is None:
-                if s1 not in regs:
-                    raise ValueError(f"conversion vers %{dst} : registre %{s1} inconnu")
-                regs[dst] = regs[s1]
+            conv = _ll_conv_types(line)
+            # 0.4.1 — sémantique RÉELLE des conversions scalaires iN (N < 64) :
+            # l'IR interne est 64 bits ; un alias pur faussait les blocs qui
+            # mélangent i32 et i64. zext/trunc → masque sur la largeur source ;
+            # sext → extension de signe arithmétique (xor/sub sur le bit de
+            # signe). bitcast et largeurs égales restent des alias gratuits.
+            src_t = conv[1] if conv else "i64"
+            scalar_src = re.fullmatch(r"i(\d+)", src_t)
+            src_w = int(scalar_src.group(1)) if scalar_src else None
+            if c1 is not None:
+                if scalar_src and src_w < 64 and op in ("zext", "trunc"):
+                    regs[dst] = const_reg(int(c1) & ((1 << src_w) - 1))
+                elif scalar_src and src_w < 64 and op == "sext":
+                    regs[dst] = const_reg(_ll_sext_const(int(c1), src_w))
+                else:
+                    regs[dst] = const_reg(int(c1) & MASK)
+            elif s1 not in regs:
+                raise ValueError(f"conversion vers %{dst} : registre %{s1} inconnu")
             else:
-                regs[dst] = const_reg(int(c1) & MASK)
+                # Passe 1 : les constantes de masque/signe sont collectées ICI
+                # (invariant V17 : TOUTES les constantes avant toute
+                # allocation) ; le placeholder regs[dst] est écrasé par la
+                # passe 2, qui émet les instructions dans l'ordre SSA.
+                if scalar_src and src_w < 64 and op in ("zext", "trunc", "sext"):
+                    const_reg((1 << src_w) - 1)
+                    if op == "sext":
+                        const_reg(1 << (src_w - 1))
+                regs[dst] = regs[s1]
+                parsed.append(("conv", dst, op, s1, None, src_w))
             dest_type = re.search(r"\bto\s+(i(?:8|16|32|64|128)|<[^>]+>)",
                                   line)
             types[dst] = dest_type.group(1) if dest_type else "i64"
@@ -618,6 +662,25 @@ def parse_ll(text):
             r1 = reg_or_const(s1, c1)
             r2 = reg_or_const(s2, c2)
             prog.append((_LL_ICMP_MAP[pred], r1, r2, 0, 0))
+        elif kind == "conv":
+            _, _, op, s1, _c, src_w = entry
+            r1 = regs[s1]
+            if op == "bitcast" or src_w is None or src_w == 64:
+                # Alias gratuit (bitcast, ou source déjà 64 bits).
+                regs[dst] = r1
+                continue
+            m_src = (1 << src_w) - 1
+            if op in ("zext", "trunc"):
+                prog.append(("and", r1, const_reg(m_src), 0, 0))
+            else:  # sext : extension de signe arithmétique
+                sign_bit = 1 << (src_w - 1)
+                prog.append(("and", r1, const_reg(m_src), 0, 0))
+                r_masked = n_inputs + len(consts) + len(prog) - 1
+                prog.append(("xor", r_masked, const_reg(sign_bit), 0, 0))
+                r_flipped = n_inputs + len(consts) + len(prog) - 1
+                prog.append(("sub", r_flipped, const_reg(sign_bit), 0, 0))
+            regs[dst] = n_inputs + len(consts) + len(prog) - 1
+            continue
         else:
             _, _, cond, s1, c1, s2, c2 = entry
             rc = regs[cond]

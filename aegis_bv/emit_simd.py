@@ -62,6 +62,7 @@ def _intrinsics(width):
                 "or": "_mm_or_si128", "slli": "_mm_slli_epi32",
                 "ternlog": "_mm_ternarylogic_epi32",
                 "set_epi64x": "_mm_set_epi64x",
+                "shuf": "_mm_shuffle_epi8",
                 "zero": "_mm_setzero_si128", "set1": "_mm_set1_epi32"}
     if width == 256:
         return {"ty": "__m256i", "n64": 4, "feature": "avx2",
@@ -70,6 +71,7 @@ def _intrinsics(width):
                 "or": "_mm256_or_si256", "slli": "_mm256_slli_epi32",
                 "ternlog": "_mm256_ternarylogic_epi32",
                 "set_epi64x": "_mm256_set_epi64x",
+                "shuf": "_mm256_shuffle_epi8",
                 "zero": "_mm256_setzero_si256", "set1": "_mm256_set1_epi32"}
     if width == 512:
         return {"ty": "__m512i", "n64": 8, "feature": "avx512f,avx512vl",
@@ -78,6 +80,7 @@ def _intrinsics(width):
                 "or": "_mm512_or_si512", "slli": "_mm512_slli_epi32",
                 "ternlog": "_mm512_ternarylogic_epi32",
                 "set_epi64x": "_mm512_set_epi64",
+                "shuf": "_mm512_shuffle_epi8",
                 "zero": "_mm512_setzero_si512", "set1": "_mm512_set1_epi32"}
     raise SimdEmitRefused(f"largeur non supportée : {width}")
 
@@ -139,9 +142,11 @@ def emit_simd_c(res, n_inputs, name="aegis_simd"):
              " * MINIMALITÉ NON ÉTABLIE. */",
              "#include <immintrin.h>",
              "#include <stdint.h>", ""]
-    args = I["ty"] + " x" + (f", {I['ty']} y" if n_inputs == 2 else "")
+    from ir import input_names
+    inames = input_names(n_inputs)
+    args = ", ".join(f"{I['ty']} {n}" for n in inames)
     body = []
-    names = ["x"] + (["y"] if n_inputs == 2 else [])
+    names = list(inames)
     for k, c in enumerate(consts):
         body.append(_const_decl(width, k, c, I, "c"))
         names.append(f"c{k}")
@@ -163,6 +168,8 @@ def emit_simd_c(res, n_inputs, name="aegis_simd"):
         elif op == "vpmovmskb":
             body.append(f"    {I['ty']} {v} = "
                         f"_mm_cvtsi32_si128(_mm_movemask_epi8({a}));")
+        elif op == "vpshufb":
+            body.append(f"    {I['ty']} {v} = {I['shuf']}({a}, {names[r2]});")
         else:
             fn = (I["add"] if op == "vadd32" else I["sub"] if op == "vsub32"
                   else I["xor"] if op.startswith("vxor") else I["slli"])
@@ -190,9 +197,11 @@ def emit_simd_rust(res, n_inputs, name="aegis_simd"):
              "// MINIMALITÉ NON ÉTABLIE.",
              "#[cfg(target_arch = \"x86_64\")]",
              "use std::arch::x86_64::*;", ""]
-    args = f"x: {I['ty']}" + (f", y: {I['ty']}" if n_inputs == 2 else "")
+    from ir import input_names
+    inames = input_names(n_inputs)
+    args = ", ".join(f"{n}: {I['ty']}" for n in inames)
     body = ["    #![allow(unused_variables)]"]
-    names = ["x"] + (["y"] if n_inputs == 2 else [])
+    names = list(inames)
     for k, c in enumerate(consts):
         body.append(_const_decl(width, k, c, I, "rust"))
         names.append(f"c{k}")
@@ -209,6 +218,8 @@ def emit_simd_rust(res, n_inputs, name="aegis_simd"):
         elif op == "vpmovmskb":
             body.append(f"    let {v} = "
                         f"_mm_cvtsi32_si128(_mm_movemask_epi8({a}));")
+        elif op == "vpshufb":
+            body.append(f"    let {v} = {I['shuf']}({a}, {names[r2]});")
         else:
             fn = (I["add"] if op == "vadd32" else I["sub"] if op == "vsub32"
                   else I["xor"] if op.startswith("vxor") else I["slli"])
@@ -220,6 +231,8 @@ def emit_simd_rust(res, n_inputs, name="aegis_simd"):
         names.append(v)
     body.append(f"    {names[-1]}")
     feats = ",".join(I["feature"].split(","))
+    if any(p[0] == "vpshufb" for p in prog) and "ssse3" not in feats:
+        feats = f"{feats},ssse3" if feats else "ssse3"
     lines.append(f"#[target_feature(enable = \"{feats}\")]")
     lines.append(f"pub unsafe fn {name}({args}) -> {I['ty']} {{")
     lines += body

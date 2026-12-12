@@ -29,7 +29,7 @@ from ir import (_simd_lane_consts,
                 SYNTH_OPS,
                 COMMUTATIVE_ALL, MASK128, SIMD_L32, SIMD_H32, SIMD_ONES32,
                 mask_for, simd_lane_mask, base_tests, prog_on_tests,
-                shift_amt, op_cost, prog_demanded_bits)
+                shift_amt, op_cost, prog_demanded_bits, input_names)
 from ops_ext import EXT_OPS, ext_bz_equiv
 
 MAX_CEX_ITER = 24
@@ -46,7 +46,7 @@ def _warm_tests(tests, n_inputs, width, max_points):
     out = list(tests)
     seen = set(out)
     for _ in range(warm):
-        t = (rng.getrandbits(width), rng.getrandbits(width) if n_inputs == 2 else 0)
+        t = tuple(rng.getrandbits(width) for _ in range(n_inputs))
         if t not in seen:
             seen.add(t)
             out.append(t)
@@ -94,7 +94,10 @@ def remember_cex(width, n_inputs, cex):
         data = load_cex_bank()
         key = f"{width}:{n_inputs}"
         lst = [list(t) for t in data.get(key, []) if isinstance(t, (list, tuple))]
-        pair = [int(cex[0]) & mask_for(width), int(cex[1]) & mask_for(width)]
+        vals = [int(v) & mask_for(width) for v in cex[:2]]
+        while len(vals) < 2:
+            vals.append(0)
+        pair = vals
         if pair in lst:
             return False
         lst.append(pair)
@@ -261,9 +264,19 @@ def _bz_vpshufb_const(ctx, a, idx):
 
 
 def prog_to_bz(ctx, prog, consts, n_inputs, X, Y, width=64):
-    """Évalue un programme IR dans Bitwuzla sur x, y SYMBOLIQUES."""
+    """Évalue un programme IR dans Bitwuzla sur des entrées SYMBOLIQUES.
+
+    0.4.1 — arité quelconque 1..6 : `X` est le terme de la 1re entrée ; les
+    entrées supplémentaires sont prises dans `Y` (liste ou terme unique —
+    compatibilité d'appel historique à 2 entrées)."""
     n_base = n_inputs + len(consts)
-    regs = [X] + ([Y] if n_inputs == 2 else [])
+    if isinstance(Y, (list, tuple)):
+        inputs = [X] + list(Y)
+    else:
+        inputs = [X] + ([Y] if n_inputs >= 2 else [])
+    if len(inputs) < n_inputs:
+        raise ValueError(f"prog_to_bz : {len(inputs)} termes pour {n_inputs} entrées")
+    regs = list(inputs[:n_inputs])
     for c in consts:
         regs.append(ctx.val(c))
     for inst in prog:
@@ -315,7 +328,9 @@ def _equiv_core(cand_prog, spec_prog, consts, n_inputs, spec_consts, width,
     try:
         spec_consts = consts if spec_consts is None else spec_consts
         ctx = Bz(timeout_s, width)
-        X = ctx.const("x"); Y = ctx.const("y")
+        inputs = [ctx.const(n) for n in input_names(n_inputs)]
+        X = inputs[0]
+        Y = inputs[1:]
         cand = prog_to_bz(ctx, cand_prog, consts, n_inputs, X, Y, width)
         targ = prog_to_bz(ctx, spec_prog, spec_consts, n_inputs, X, Y, width)
         ctx.assert_(ctx.not_(ctx.eq(cand, targ)))
@@ -323,8 +338,10 @@ def _equiv_core(cand_prog, spec_prog, consts, n_inputs, spec_consts, width,
         if res == "UNSAT":
             return ("UNSAT", None)
         if res == "SAT":
-            return ("SAT", (ctx.value_of(X),
-                            ctx.value_of(Y) if n_inputs == 2 else 0))
+            vals = tuple(ctx.value_of(t) for t in inputs)
+            if n_inputs == 1:
+                vals = (vals[0], 0)
+            return ("SAT", vals)
         return ("UNKNOWN", None)
     except Exception:
         return ("CRASH", None)
@@ -796,9 +813,11 @@ def synthesize_with_consts(spec_prog, consts, n_inputs, max_instrs=6, max_points
     if use_cex_bank:
         seen0 = set(tests)
         for t in bank_cexs(width, n_inputs):
-            if t not in seen0 and len(tests) < max_points:
-                seen0.add(t)
-                tests.append(t)
+            full = tuple(t) + (0,) * max(0, n_inputs - len(t))
+            full = full[:n_inputs]
+            if full not in seen0 and len(tests) < max_points:
+                seen0.add(full)
+                tests.append(full)
 
     dmask = None
     if demanded is not None:
@@ -826,8 +845,8 @@ def synthesize_with_consts(spec_prog, consts, n_inputs, max_instrs=6, max_points
             target_vals = prog_on_tests(spec_prog, consts, n_inputs, tests, width)
             ctx = Bz(max(1.0, remaining), width)
             reg_vals = []
-            for (x, y) in tests:
-                row = [ctx.val(x)] + ([ctx.val(y)] if n_inputs == 2 else [])
+            for t in tests:
+                row = [ctx.val(v) for v in tuple(t)[:n_inputs]]
                 row += [ctx.val(c) for c in consts]
                 reg_vals.append(row)
             tvals = [ctx.val(v) for v in target_vals]
@@ -873,8 +892,10 @@ def synthesize_with_consts(spec_prog, consts, n_inputs, max_instrs=6, max_points
             tests.append(cex)
             remember_cex(width, n_inputs, cex)
             if verbose:
-                print(f"      ↻ CEX SMT x=0x{cex[0]:016x}"
-                      + (f" y=0x{cex[1]:016x}" if n_inputs == 2 else ""))
+                msg = f"      ↻ CEX SMT x=0x{cex[0]:016x}"
+                if n_inputs >= 2:
+                    msg += f" y=0x{cex[1]:016x}"
+                print(msg)
     return (None, list(consts), 0, "NO_CANDIDATE")
 
 

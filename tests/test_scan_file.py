@@ -155,7 +155,9 @@ class TestScanCLI(unittest.TestCase):
                 content = f.read()
             self.assertIn("theorem blk_f1_0", content)
             self.assertIn("theorem blk_f2_0", content)
-            self.assertIn("bv_decide", content)
+            # 0.4.1 : juge ring/omega pour les const_mul, bv_decide sinon —
+            # l'artefact certifié contient toujours l'un des deux.
+            self.assertRegex(content, r"bv_decide|omega")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

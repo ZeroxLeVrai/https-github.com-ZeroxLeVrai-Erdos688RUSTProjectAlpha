@@ -27,7 +27,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from i18n import tr
-from ir import prog_cost
+from ir import prog_cost, prog_latency
 from pipeline import optimize
 
 CARGO_TIMEOUT_S = 1800
@@ -68,7 +68,7 @@ def _cargo_build(crate, timeout=CARGO_TIMEOUT_S):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="cargo-aegis",
-        description="Aegis-bv 0.4.0 : superoptimer un crate Rust avec "
+        description="Aegis-bv 0.4.1 : superoptimer un crate Rust avec "
                     "certificats Lean 4 (cargo aegis)")
     ap.add_argument("path", nargs="?", default=".",
                     help="racine du crate Cargo (défaut : répertoire courant)")
@@ -160,15 +160,27 @@ def main(argv=None):
 
     if args.emit_rust:
         from emitcode import emit_rust, EmitRefused
-        parts = ["// Généré par cargo-aegis (Aegis-bv 0.4.0) — certificat : "
+        from lean_judge import build_lean
+        parts = ["// Généré par cargo-aegis (Aegis-bv 0.4.1) — certificat : "
                  "proofs/aegis_certified.lean", ""]
         ok = 0
         for name, (b, res) in sources.items():
+            # 0.4.1 : métadonnées réelles (coût avant/après, latences,
+            # certificat Lean certifié) — l'en-tête émis ne doit plus
+            # afficher « Coût : None -> None » ni le SHA-256 du vide.
             try:
-                src = emit_rust({"status": "PROVED", "prog": res["prog"],
-                                 "consts": res["consts"],
-                                 "hypotheses": []},
-                                b["n_inputs"], name=name, width=64)
+                spec_cost = prog_cost(b["prog"])
+                res_meta = {"status": "PROVED", "prog": res["prog"],
+                            "consts": res["consts"], "hypotheses": [],
+                            "spec_cost": spec_cost, "cost": res["cost"],
+                            "spec_latency": prog_latency(
+                                b["prog"], b["consts"], b["n_inputs"], 64),
+                            "latency": prog_latency(
+                                res["prog"], res["consts"], b["n_inputs"], 64),
+                            "lean": build_lean(name, res["targ_lean"],
+                                               res["cand_lean"],
+                                               b["n_inputs"], width=64)}
+                src = emit_rust(res_meta, b["n_inputs"], name=name, width=64)
             except (EmitRefused, ValueError, KeyError):
                 continue
             parts.append(src)

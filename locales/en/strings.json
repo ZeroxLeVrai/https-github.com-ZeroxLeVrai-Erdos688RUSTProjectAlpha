@@ -169,7 +169,7 @@
   "cli.export_refused": "  export refused: {exc}",
   "cli.simd_refused": "  SIMD export refused: {exc}",
   "cli.optimality_line": "  optimality: {status}",
-  "cli.mine_rules_done": "  mining: {n} PROVED rules",
+  "cli.mine_rules_done": "✓ Rule mining done: {examined} specs examined, {candidates} candidates ({proved} proved) → {path}",
   "cli.export_rules_done": "  export: {n} rules (TEMPLATES for human review)",
   "cli.scan_impossible": "  ✗ scan failed: {e}",
   "cli.scan_header": " Aegis-bv SCAN — {path}: {n_blocks} clean block(s), {n_skipped} skipped",

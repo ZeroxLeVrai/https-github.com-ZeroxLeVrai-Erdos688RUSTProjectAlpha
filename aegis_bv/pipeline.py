@@ -36,8 +36,8 @@ MAX_CEX_ITER = 16
 def _random_tests(n_inputs, n, seed, width=64):
     import random
     rng = random.Random(seed)
-    return [(rng.getrandbits(width),
-             rng.getrandbits(width) if n_inputs == 2 else 0) for _ in range(n)]
+    return [tuple(rng.getrandbits(width) for _ in range(n_inputs))
+            for _ in range(n)]
 
 
 def _adaptive_search_plan(spec_prog, width, rust_ok, best_known,
@@ -114,7 +114,9 @@ def diff_check(cand_prog, cand_consts, spec_prog, spec_consts, n_inputs, cexs,
     exp = prog_on_tests(spec_prog, spec_consts, n_inputs, tests, width)
     for t, g, e in zip(tests, got, exp):
         if g != e:
-            return (t[0], t[1] if n_inputs == 2 else 0)
+            if n_inputs <= 2:
+                return (t[0], t[1] if n_inputs == 2 else 0)
+            return tuple(t)[:n_inputs]
     return None
 
 
@@ -151,7 +153,8 @@ def optimize(spec_prog, consts, n_inputs, name="opt", max_cost=6, smt_instrs=6,
              width=64, free_consts=0, demanded=None, engine_threads=None,
              race=True, use_sketch=False, rule_widths=None, proof_scope=None,
              fast=False, mca_cpu=None, use_lean_db=False, seen_bits=None,
-             proof_mode="auto", arch=None, constant_time=False):
+             proof_mode="auto", arch=None, constant_time=False,
+             trust_cache=False):
     """Retourne {status, cost, spec_cost, stage, prog, consts, lean, lean_s,
     seconds, width}.
 
@@ -257,8 +260,12 @@ def optimize(spec_prog, consts, n_inputs, name="opt", max_cost=6, smt_instrs=6,
         return run_lean(code, path, arity)
 
     if use_cache:
+        # 0.4.1 — --trust-cache : signature SHA-256 du certificat stocké
+        # (cache.cert_sha) au lieu du re-joue Lean systématique. JAMAIS en
+        # mode strict TCB : la re-vérification Lean y reste obligatoire.
+        trust = bool(trust_cache) and os.environ.get("AEGIS_STRICT_TCB") != "1"
         entry = cache_mod.lookup(fp, name, spec_prog, consts, n_inputs, lean_verify,
-                                 width=width)
+                                 width=width, trust=trust)
         if entry is not None and not fast and \
                 entry.get("search_mode") != "exhaustive":
             entry = None
@@ -294,9 +301,10 @@ def optimize(spec_prog, consts, n_inputs, name="opt", max_cost=6, smt_instrs=6,
                             + _strict_reason + ") — supprimer le cache "
                             "(--fresh-cache) ou relancer sans --fast")
             import sys as _sys
+            _trusted = bool(entry.get("trusted"))
             _sys.stderr.write(
                 f"[TCB] pipeline {name} | diff=CACHED rust=CACHED bz=CACHED "
-                f"lean=OK(cached,mode={entry_mode or 'unknown'}) "
+                f"lean={'TRUSTED(cert_sha)' if _trusted else 'OK(cached,mode=' + str(entry_mode or 'unknown') + ')'} "
                 f"| audits={tcb_audits} "
                 f"| verdict={'CACHED_EXHAUSTIVE' if entry_mode == 'exhaustive' else 'CACHED'} "
                 f"| t={round(time.time() - t0, 1)}s\n")
@@ -306,6 +314,7 @@ def optimize(spec_prog, consts, n_inputs, name="opt", max_cost=6, smt_instrs=6,
                     "prog": [tuple(p) for p in entry["prog"]],
                     "consts": entry["consts"], "lean": entry["lean"],
                     "lean_s": entry.get("replay_s", 0.0),
+                    "trusted": _trusted,
                     "latency": prog_latency([tuple(p) for p in entry["prog"]],
                                             entry["consts"], n_inputs, width),
                     "spec_latency": spec_latency, "width": width,
@@ -373,8 +382,8 @@ def optimize(spec_prog, consts, n_inputs, name="opt", max_cost=6, smt_instrs=6,
     # (diff_check puis preuve directe Lean 4 bv_decide, cf. boucle d'oracles).
     if os.environ.get("AEGIS_SIMD_SYNTH") == "1" and width in (128, 256, 512):
         try:
-            from lut3_synth import propose_lut3, propose_swar
-            for _propose in (propose_lut3, propose_swar):
+            from lut3_synth import propose_lane_seq, propose_lut3, propose_swar
+            for _propose in (propose_lut3, propose_swar, propose_lane_seq):
                 try:
                     r = _propose(spec_prog, consts, n_inputs)
                     if r is not None and r[2] < spec_cost:
@@ -696,7 +705,7 @@ def optimize(spec_prog, consts, n_inputs, name="opt", max_cost=6, smt_instrs=6,
         stage_stats["lean_status"] = status
         stage_stats["lean_info"] = info if isinstance(info, str) else None
         stage_stats["proof_mode"] = nat_mode
-        if status == "CEX" and isinstance(info, (tuple, list)) and len(info) >= 2:
+        if status == "CEX" and isinstance(info, (tuple, list)) and len(info) >= 1:
             # V24 : remontée CEX Lean → banque persistante (côté smt_synth).
             # Fail-soft : la banque est une optimisation, jamais une obligation.
             try:
@@ -714,7 +723,7 @@ def optimize(spec_prog, consts, n_inputs, name="opt", max_cost=6, smt_instrs=6,
             ldt += ldt2
             stage_stats["lean_status"] = status
             stage_stats["lean_info"] = info if isinstance(info, str) else None
-            if status == "CEX" and isinstance(info, (tuple, list)) and len(info) >= 2:
+            if status == "CEX" and isinstance(info, (tuple, list)) and len(info) >= 1:
                 try:
                     from smt_synth import remember_cex
                     remember_cex(width, n_inputs, info)
@@ -1081,16 +1090,15 @@ def _omega_diff_176(spec_prog, spec_consts, cand_prog, cand_consts,
     import random as _random
     base = list(base_tests(n_inputs, width))[:16]
     while len(base) < 16:
-        base.append((0, 0))
+        base.append((0,) * n_inputs)
     rng = _random.Random(DIFF_SEED ^ (width * 97) ^ n_inputs)
-    lanes = base + [(rng.getrandbits(width),
-                     rng.getrandbits(width) if n_inputs == 2 else 0)
+    lanes = base + [tuple(rng.getrandbits(width) for _ in range(n_inputs))
                     for _ in range(160)]
     got = prog_on_tests(cand_prog, cand_consts, n_inputs, lanes, width)
     exp = prog_on_tests(spec_prog, spec_consts, n_inputs, lanes, width)
     for t, g, e in zip(lanes, got, exp):
         if g != e:
-            return False, (t[0], t[1] if n_inputs == 2 else 0)
+            return False, tuple(t)[:n_inputs]
     return True, None
 
 

@@ -106,7 +106,9 @@ def simd_width_ok(op, width):
 
     vadd32/vsub32/vshl32 : voies 32 bits, 4/8/16 voies (128/256/512).
     vxor128/256/512 : largeur appariée exactement.
-    vpshufb + ops étendues non génériques (pmaddwd/vpmovmskb) : 128 SEULEMENT.
+    vpshufb : 0.4.1 — 128/256/512 (remaniement d'octets par bloc 128 bits,
+    sémantique AVX2/AVX-512 réelle) ; ops étendues non génériques
+    (pmaddwd/vpmovmskb) : 128 SEULEMENT.
     lut3 (ops_ext) : générique par voie → 128/256/512.
     """
     if op in ("vadd32", "vsub32", "vshl32", "lut3"):
@@ -117,7 +119,9 @@ def simd_width_ok(op, width):
         return width == 256
     if op == "vxor512":
         return width == 512
-    if op in ("vpshufb", "pmaddwd", "vpmovmskb"):
+    if op == "vpshufb":
+        return width in (128, 256, 512)
+    if op in ("pmaddwd", "vpmovmskb"):
         return width == 128
     return False
 
@@ -227,6 +231,18 @@ def _pshufb(a, idx):
     return r
 
 
+def _pshufb_wide(a, idx, width):
+    """0.4.1 — vpshufb 256/512 : sémantique AVX2/AVX-512 réelle, un
+    remaniement d'octets INDÉPENDANT par bloc 128 bits (lane), jamais un
+    remaniement global du vecteur."""
+    r = 0
+    for k in range(width // 128):
+        ai = (a >> (128 * k)) & MASK128
+        ii = (idx >> (128 * k)) & MASK128
+        r |= _pshufb(ai, ii) << (128 * k)
+    return r
+
+
 def ir_eval(op, a, b, c=0, width=64, imm=0):
     """Sémantique de référence — un seul endroit, utilisé par tous les étages.
 
@@ -273,7 +289,9 @@ def ir_eval(op, a, b, c=0, width=64, imm=0):
             return ((a << k) & mask_for(width)
                     & simd_lane_mask(k, width // 32))
         if op == "vpshufb":
-            return _pshufb(a, b)
+            if width == 128:
+                return _pshufb(a, b)
+            return _pshufb_wide(a, b, width)
     s = b & (width - 1)
     if op == "shl":
         return (a << s) & m
@@ -513,7 +531,7 @@ def prog_to_lean(prog, consts, n_inputs, cfg=None, width=64):
     cfg = cfg or DEFAULT_LEAN_CONFIG
     mask = mask_for(width)
     sign_lit = f"({sign_for(width)} : BitVec {width})"
-    n_base = 1 + (1 if n_inputs == 2 else 0) + len(consts)
+    n_base = n_inputs + len(consts)
     reads = [0] * (n_base + len(prog))
     for _i, inst in enumerate(prog):
         op = inst[0]
@@ -531,9 +549,7 @@ def prog_to_lean(prog, consts, n_inputs, cfg=None, width=64):
             reads[d] += 1
     shared = (len(prog) >= 3
               and any(reads[n_base + i] > 1 for i in range(len(prog))))
-    names = ["x"]
-    if n_inputs == 2:
-        names.append("y")
+    names = input_names(n_inputs)
     for c in consts:
         names.append(f"({c & mask} : BitVec {width})")
     exprs = []
@@ -604,14 +620,19 @@ def prog_to_lean(prog, consts, n_inputs, cfg=None, width=64):
             e = _lean_concat(parts)
         elif op == "vpshufb":
             # r2 est un registre CONSTANT (sous-ensemble strict, validé partout)
+            # 0.4.1 : remaniement par bloc 128 bits (AVX2/AVX-512) — la lane
+            # k lit UNIQUEMENT ses propres octets (128*k + 8*(c & 15)) ; à
+            # width=128 la sortie reste byte-identique à la V13.
             idx = consts[r2 - n_inputs] & MASK128
             bytes_hi_to_lo = []
-            for i in range(15, -1, -1):
-                cbyte = (idx >> (8 * i)) & 0xFF
-                if cbyte & 0x80:
-                    bytes_hi_to_lo.append("(0 : BitVec 8)")
-                else:
-                    bytes_hi_to_lo.append(_lean_lanes(a, width, 8 * (cbyte & 15), 8))
+            for k in range(width // 128 - 1, -1, -1):
+                for i in range(15, -1, -1):
+                    cbyte = (idx >> (8 * i)) & 0xFF
+                    if cbyte & 0x80:
+                        bytes_hi_to_lo.append("(0 : BitVec 8)")
+                    else:
+                        bytes_hi_to_lo.append(
+                            _lean_lanes(a, width, 128 * k + 8 * (cbyte & 15), 8))
             e = _lean_concat(bytes_hi_to_lo)
         else:
             sym = {"add": "+", "sub": "-", "mul": "*", "xor": "^^^",
@@ -784,32 +805,69 @@ def prog_demanded_bits(prog, consts, n_inputs, width=64):
     return (~kz[-1]) & m
 
 
+# 0.4.1 — entrées multiples : le frontend LLVM accepte jusqu'à 6 paramètres ;
+# les noms Lean/C/Rust des entrées suivent cette table (x, y inchangés pour
+# les arités 1 et 2 — compatibilité lean_sha des caches et byte-compat V13).
+_INPUT_NAMES = ("x", "y", "z", "t", "u", "v")
+
+MAX_INPUTS = len(_INPUT_NAMES)
+
+
+def input_names(n_inputs):
+    """Noms des registres d'entrée (x, y, z, t, u, v) — arité 1..6."""
+    if not isinstance(n_inputs, int) or isinstance(n_inputs, bool) \
+            or not 1 <= n_inputs <= MAX_INPUTS:
+        raise ValueError(f"arité non supportée : {n_inputs} (1..{MAX_INPUTS})")
+    return list(_INPUT_NAMES[:n_inputs])
+
+
 def base_tests(n_inputs, width=64):
-    """Vecteurs de base (edge cases) — le chemin 64 bits est IDENTIQUE à V13."""
+    """Vecteurs de base (edge cases) — le chemin 64 bits est IDENTIQUE à V13.
+    Arités 1 et 2 : vecteurs historiques inchangés (octet pour octet).
+    Arités 3..6 : flux déterministes dérivés des mêmes valeurs de base."""
     b1 = [0, 1, 2, 3, 7, 15, 31, 63, 0x5555555555555555, 0xAAAAAAAAAAAAAAAA,
           0x7FFFFFFFFFFFFFFF, 0x8000000000000000, 0xFFFFFFFFFFFFFFFF,
           0x123456789ABCDEF0, 0xFEDCBA9876543210, 0x00000000FFFFFFFF]
     if width == 64:
         if n_inputs == 1:
             return [(x, 0) for x in b1]
-        return [(0, 0), (0, 1), (1, 0), (1, 1), (0, MASK), (MASK, 0),
-                (MASK, MASK), (3, 7), (7, 3),
-                (0x7FFFFFFFFFFFFFFF, 0x8000000000000000),
-                (0x8000000000000000, 0x7FFFFFFFFFFFFFFF),
-                (0x123456789ABCDEF0, 0xFEDCBA9876543210),
-                (0xFEDCBA9876543210, 0x123456789ABCDEF0), (63, 1), (1, 63),
-                (0x5555555555555555, 0xAAAAAAAAAAAAAAAA)]
-    m = mask_for(width)
-    if width == 128:
-        ext = [m, m >> 1, sign_for(width), SIMD_L32, SIMD_H32, SIMD_ONES32,
-               0x00FF00FF00FF00FF00FF00FF00FF00FF,
-               0xFFFFFFFF00000000FFFFFFFF00000000]
-        vals = list(dict.fromkeys((b1 + ext) + [v << 64 for v in b1[:8]]))
+        if n_inputs == 2:
+            return [(0, 0), (0, 1), (1, 0), (1, 1), (0, MASK), (MASK, 0),
+                    (MASK, MASK), (3, 7), (7, 3),
+                    (0x7FFFFFFFFFFFFFFF, 0x8000000000000000),
+                    (0x8000000000000000, 0x7FFFFFFFFFFFFFFF),
+                    (0x123456789ABCDEF0, 0xFEDCBA9876543210),
+                    (0xFEDCBA9876543210, 0x123456789ABCDEF0), (63, 1), (1, 63),
+                    (0x5555555555555555, 0xAAAAAAAAAAAAAAAA)]
+        vals = list(b1)
+        m = MASK
     else:
-        vals = list(dict.fromkeys([v & m for v in b1] + [m, m >> 1,
-                                                        sign_for(width)]))
+        m = mask_for(width)
+        if width == 128:
+            ext = [m, m >> 1, sign_for(width), SIMD_L32, SIMD_H32, SIMD_ONES32,
+                   0x00FF00FF00FF00FF00FF00FF00FF00FF,
+                   0xFFFFFFFF00000000FFFFFFFF00000000]
+            vals = list(dict.fromkeys((b1 + ext) + [v << 64 for v in b1[:8]]))
+        else:
+            vals = list(dict.fromkeys([v & m for v in b1] + [m, m >> 1,
+                                                            sign_for(width)]))
     if n_inputs == 1:
         return [(x, 0) for x in vals]
-    out = [(a, b) for a, b in zip(vals, reversed(vals))]
-    out += [(0, m), (m, 0), (m, m), (1, m)]
+    if n_inputs == 2:
+        out = [(a, b) for a, b in zip(vals, reversed(vals))]
+        out += [(0, m), (m, 0), (m, m), (1, m)]
+        return list(dict.fromkeys(out))
+    streams = [vals,
+               list(reversed(vals)),
+               vals[1:] + vals[:1],
+               [v ^ m for v in vals],
+               [(v >> 1) | (v & (m >> (width - 1))) & m for v in vals],
+               [(v ^ (m >> 1)) & m for v in vals]][:n_inputs]
+    out = list(zip(*streams))
+    out += [(0,) * n_inputs, (m,) * n_inputs, (1,) + (0,) * (n_inputs - 1),
+            (0,) * (n_inputs - 1) + (1,)]
+    for k in range(n_inputs):
+        edge = [m] * n_inputs
+        edge[k] = 0
+        out.append(tuple(edge))
     return list(dict.fromkeys(out))
